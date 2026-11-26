@@ -1,0 +1,460 @@
+import { ref, Ref } from 'vue'
+
+export const DEVICE_NAME = 'Ambition'
+const SERVICE_UUID = '2fd50000-de45-4d42-b767-032685611570'
+const SWITCH_UUID = '2fd50001-de45-4d42-b767-032685611570'
+
+type NearbyDevice = {
+  id: string
+  signal: number
+}
+
+type ServoBle = {
+  phase: Ref<string>
+  lamp: Ref<string>
+  writing: Ref<boolean>
+  notice: Ref<string>
+  devices: Ref<NearbyDevice[]>
+  selectDevice: (target: string) => void
+  setLamp: (turnOn: boolean) => void
+  toggleLink: () => void
+  listen: () => void
+  release: () => void
+}
+
+export function useServoBle(): ServoBle {
+  const phase = ref('idle')
+  const lamp = ref('unknown')
+  const writing = ref(false)
+  const notice = ref('')
+  const devices = ref<NearbyDevice[]>([])
+
+  // #ifdef APP-ANDROID || APP-IOS
+  const missingBluetooth = '当前运行基座缺少蓝牙功能。请用 HBuilderX 5.36 或更新版本重新运行到手机。'
+  const lostLink = '蓝牙连接已中断，请重新连接后读取灯光状态。'
+  const notConnected = 1509003
+  const logPrefix = '[灯控 BLE] '
+  let listenersReady = false
+  let deviceId = ''
+  let serviceId = ''
+  let characteristicId = ''
+  let scanTimer = 0
+  let readTimer = 0
+  let foundListener = 0
+  let linkListener = 0
+  let valueListener = 0
+  let adapterListener = 0
+  let adapterReady = false
+  let session = 0
+
+  function clearScanTimer() {
+    if (scanTimer != 0) clearTimeout(scanTimer)
+    scanTimer = 0
+  }
+
+  function clearReadTimer() {
+    if (readTimer != 0) clearTimeout(readTimer)
+    readTimer = 0
+  }
+
+  function reset(message: string) {
+    session += 1
+    clearScanTimer()
+    clearReadTimer()
+    deviceId = ''
+    serviceId = ''
+    characteristicId = ''
+    lamp.value = 'unknown'
+    writing.value = false
+    devices.value = []
+    notice.value = message
+    phase.value = 'idle'
+  }
+
+  function bluetoothError(code: number, fallback: string): string {
+    console.warn(logPrefix + fallback + ' 错误码 ' + code.toString())
+    if (code == 1509603 || code == 1500102) return '请先打开手机蓝牙，再重新搜索。'
+    if (code == 1509602) return '请在系统设置中允许此应用使用蓝牙。'
+    if (code == 1509008) return '请授予定位权限并打开手机定位，再重新搜索。'
+    return fallback + '（' + code.toString() + '）'
+  }
+
+  function closeAdapter(attempt: number, message: string) {
+    console.log(logPrefix + '正在重置蓝牙适配器')
+    uni.closeBluetoothAdapter({
+      complete: () => {
+        if (attempt != session) return
+        adapterReady = false
+        reset(message)
+      }
+    })
+  }
+
+  function finishScan(reason: string) {
+    if (phase.value != 'scanning') return
+    clearScanTimer()
+    const attempt = session
+    phase.value = 'stopping'
+    uni.stopBluetoothDevicesDiscovery({
+      success: () => {
+        if (attempt != session) return
+        console.log(logPrefix + reason + '，找到 ' + devices.value.length.toString() + ' 台灯控设备')
+        phase.value = 'idle'
+        notice.value = devices.value.length == 0 ? '未找到灯控设备。请确认 ESP32 已通电并靠近手机。' : ''
+      },
+      fail: (error) => {
+        if (attempt != session) return
+        closeAdapter(attempt, bluetoothError(error.errCode, '未能停止搜索，请重新搜索。'))
+      }
+    })
+  }
+
+  function startScan(attempt: number) {
+    if (attempt != session) return
+    phase.value = 'scanning'
+    console.log(logPrefix + '正在搜索 ' + DEVICE_NAME + '，扫描时长 8 秒')
+    uni.startBluetoothDevicesDiscovery({
+      services: [SERVICE_UUID],
+      success: () => {
+        if (attempt != session || phase.value != 'scanning') return
+        console.log(logPrefix + '已启动 BLE 扫描')
+        scanTimer = setTimeout(() => finishScan('搜索结束'), 8000)
+      },
+      fail: (error) => {
+        if (attempt != session || phase.value != 'scanning') return
+        reset(bluetoothError(error.errCode, '搜索失败，请重试。'))
+      }
+    })
+  }
+
+  function closeFailedLink(attempt: number, message: string) {
+    if (attempt != session) return
+    console.warn(logPrefix + '关闭异常连接。' + message)
+    clearReadTimer()
+    writing.value = false
+    notice.value = message
+    phase.value = 'disconnecting'
+    const target = deviceId
+    uni.closeBLEConnection({
+      deviceId: target,
+      success: () => {
+        if (attempt == session) reset(message)
+      },
+      fail: (error) => {
+        if (attempt != session) return
+        if (error.errCode == notConnected) {
+          console.log(logPrefix + '连接已关闭，错误码 ' + notConnected.toString())
+          reset(message)
+          return
+        }
+        console.warn(logPrefix + '清理连接失败，错误码 ' + error.errCode.toString())
+        closeAdapter(attempt, message)
+      }
+    })
+  }
+
+  function readLamp(attempt: number) {
+    if (attempt != session) return
+    console.log(logPrefix + '正在读取灯光状态')
+    phase.value = 'syncing'
+    readTimer = setTimeout(() => {
+      closeFailedLink(attempt, '读取灯光状态超时，请重新连接。')
+    }, 5000)
+    uni.readBLECharacteristicValue({
+      deviceId,
+      serviceId,
+      characteristicId,
+      fail: (error) => {
+        if (attempt != session || phase.value != 'syncing') return
+        if (error.errCode == notConnected) {
+          reset(bluetoothError(error.errCode, lostLink))
+          return
+        }
+        closeFailedLink(attempt, bluetoothError(error.errCode, '读取灯光状态失败，请重新连接。'))
+      }
+    })
+  }
+
+  function findCharacteristic(attempt: number) {
+    uni.getBLEDeviceCharacteristics({
+      deviceId,
+      serviceId,
+      success: (result) => {
+        if (attempt != session) return
+        for (const item of result.characteristics) {
+          const properties = item.properties
+          if (item.uuid.toLowerCase() == SWITCH_UUID &&
+              properties.read && (properties.write || properties.writeDefault)) {
+            characteristicId = item.uuid
+            console.log(logPrefix + '已找到可读写的灯光开关特征')
+            readLamp(attempt)
+            return
+          }
+        }
+        closeFailedLink(attempt, '该设备缺少可读写的灯光开关特征。')
+      },
+      fail: (error) => {
+        closeFailedLink(attempt, bluetoothError(error.errCode, '读取灯光接口失败，请重新连接。'))
+      }
+    })
+  }
+
+  function connect(attempt: number, target: string) {
+    deviceId = target
+    console.log(logPrefix + '正在连接 ' + DEVICE_NAME)
+    uni.createBLEConnection({
+      deviceId: target,
+      timeout: 10000,
+      success: () => {
+        if (attempt != session) return
+        console.log(logPrefix + '蓝牙已连接，正在查找灯控服务')
+        uni.getBLEDeviceServices({
+          deviceId: target,
+          success: (result) => {
+            if (attempt != session) return
+            for (const item of result.services) {
+              if (item.uuid.toLowerCase() == SERVICE_UUID) {
+                serviceId = item.uuid
+                console.log(logPrefix + '已找到灯控服务')
+                findCharacteristic(attempt)
+                return
+              }
+            }
+            closeFailedLink(attempt, '该设备未提供灯光控制服务。')
+          },
+          fail: (error) => {
+            closeFailedLink(attempt, bluetoothError(error.errCode, '读取灯光服务失败，请重新连接。'))
+          }
+        })
+      },
+      fail: (error) => {
+        if (attempt == session) closeFailedLink(attempt, bluetoothError(error.errCode, '连接失败，请重新搜索。'))
+      }
+    })
+  }
+  // #endif
+
+  function search() {
+    if (phase.value != 'idle') return
+    // #ifdef APP-ANDROID || APP-IOS
+    if (!listenersReady) {
+      console.warn(logPrefix + '无法搜索，蓝牙监听未启用')
+      notice.value = missingBluetooth
+      return
+    }
+    devices.value = []
+    notice.value = ''
+    phase.value = 'opening'
+    session += 1
+    const attempt = session
+    if (adapterReady) {
+      startScan(attempt)
+      return
+    }
+    try {
+      console.log(logPrefix + '正在初始化蓝牙适配器')
+      uni.openBluetoothAdapter({
+        success: () => {
+          if (attempt != session) return
+          adapterReady = true
+          console.log(logPrefix + '蓝牙适配器已就绪')
+          startScan(attempt)
+        },
+        fail: (error) => {
+          if (attempt == session) reset(bluetoothError(error.errCode, '无法启动蓝牙，请重试。'))
+        }
+      })
+    } catch (_) {
+      console.warn(logPrefix + '蓝牙适配器接口不可用。' + missingBluetooth)
+      listenersReady = false
+      reset(missingBluetooth)
+    }
+    // #endif
+    // #ifndef APP-ANDROID || APP-IOS
+    notice.value = '请在 Android 或 iPhone App 上连接蓝牙灯控设备。'
+    // #endif
+  }
+
+  function selectDevice(target: string) {
+    // #ifdef APP-ANDROID || APP-IOS
+    const previous = phase.value
+    if (previous != 'idle' && previous != 'scanning') return
+    if (!devices.value.some((item: NearbyDevice): boolean => item.id == target)) return
+    const attempt = session
+    clearScanTimer()
+    phase.value = 'connecting'
+    devices.value = []
+    notice.value = ''
+    if (previous == 'idle') {
+      connect(attempt, target)
+      return
+    }
+    uni.stopBluetoothDevicesDiscovery({
+      success: () => {
+        if (attempt == session) connect(attempt, target)
+      },
+      fail: (error) => {
+        if (attempt == session) closeAdapter(attempt, bluetoothError(error.errCode, '未能停止搜索，请重新搜索。'))
+      }
+    })
+    // #endif
+  }
+
+  function setLamp(turnOn: boolean) {
+    // #ifdef APP-ANDROID || APP-IOS
+    const requested = turnOn ? 'on' : 'off'
+    if (phase.value != 'ready' || writing.value || lamp.value == requested) return
+    const attempt = session
+    const packet = new Uint8Array(1)
+    packet[0] = turnOn ? 0x31 : 0x30
+    const action = turnOn ? '开灯' : '关灯'
+    const command = turnOn ? '0x31' : '0x30'
+    console.log(logPrefix + '发送' + action + '指令，数据 ' + command)
+    writing.value = true
+    notice.value = ''
+    uni.writeBLECharacteristicValue({
+      deviceId,
+      serviceId,
+      characteristicId,
+      value: packet.buffer,
+      writeType: 'write',
+      success: () => {
+        if (attempt != session) return
+        console.log(logPrefix + 'ESP32 已确认' + action + '指令')
+        lamp.value = requested
+        writing.value = false
+      },
+      fail: (error) => {
+        if (attempt != session) return
+        if (error.errCode == notConnected) {
+          reset(bluetoothError(error.errCode, action + '指令未确认。' + lostLink))
+          return
+        }
+        writing.value = false
+        lamp.value = 'unknown'
+        notice.value = bluetoothError(error.errCode, action + '指令未确认，正在重新读取状态。')
+        readLamp(attempt)
+      }
+    })
+    // #endif
+  }
+
+  function toggleLink() {
+    if (phase.value == 'idle') {
+      search()
+      return
+    }
+    // #ifdef APP-ANDROID || APP-IOS
+    if (phase.value == 'scanning') {
+      finishScan('手动停止搜索')
+      return
+    }
+    if (phase.value != 'ready' || writing.value) return
+    const attempt = session
+    phase.value = 'disconnecting'
+    notice.value = ''
+    console.log(logPrefix + '主动断开蓝牙')
+    uni.closeBLEConnection({
+      deviceId,
+      success: () => {
+        if (attempt != session) return
+        console.log(logPrefix + '蓝牙已断开')
+        reset('蓝牙已断开，灯保持原来的状态。')
+      },
+      fail: (error) => {
+        if (attempt != session) return
+        if (error.errCode == notConnected) {
+          console.log(logPrefix + '连接已关闭，错误码 ' + notConnected.toString())
+          reset('蓝牙已断开，灯保持原来的状态。')
+          return
+        }
+        phase.value = 'ready'
+        notice.value = bluetoothError(error.errCode, '断开失败，请重试。')
+      }
+    })
+    // #endif
+  }
+
+  // #ifdef APP-ANDROID || APP-IOS
+  function registerListeners() {
+    foundListener = uni.onBluetoothDeviceFound((event) => {
+      if (phase.value != 'scanning') return
+      for (const device of event.devices) {
+        if (device.deviceId.length == 0 || device.connectable == false) continue
+        const advertisedService = device.advertisServiceUUIDs.some((uuid: string): boolean => uuid.toLowerCase() == SERVICE_UUID)
+        if (!advertisedService && device.name != DEVICE_NAME && device.localName != DEVICE_NAME) continue
+        const index = devices.value.findIndex((item: NearbyDevice): boolean => item.id == device.deviceId)
+        const entry: NearbyDevice = { id: device.deviceId, signal: device.RSSI }
+        if (index < 0) {
+          console.log(logPrefix + '发现 ' + DEVICE_NAME + '，信号 ' + device.RSSI.toString() + ' dBm')
+          devices.value.push(entry)
+        } else {
+          devices.value.splice(index, 1, entry)
+        }
+      }
+    })
+    linkListener = uni.onBLEConnectionStateChange((event) => {
+      if (event.connected || event.deviceId != deviceId || deviceId.length == 0) return
+      if (phase.value == 'disconnecting') console.log(logPrefix + '蓝牙已断开')
+      else console.warn(logPrefix + '蓝牙连接意外中断，当前阶段 ' + phase.value)
+      const message = phase.value == 'disconnecting' ? notice.value : lostLink
+      reset(message.length > 0 ? message : '蓝牙已断开，灯保持原来的状态。')
+    })
+    valueListener = uni.onBLECharacteristicValueChange((event) => {
+      if (phase.value != 'syncing' || event.deviceId != deviceId ||
+          event.serviceId.toLowerCase() != SERVICE_UUID ||
+          event.characteristicId.toLowerCase() != SWITCH_UUID) return
+      const packet = new Uint8Array(event.value)
+      if (packet.length != 1 || (packet[0] != 0x30 && packet[0] != 0x31)) {
+        console.warn(logPrefix + '灯光状态响应无效，收到 ' + packet.length.toString() + ' 字节')
+        closeFailedLink(session, '设备返回了无法识别的灯光状态。')
+        return
+      }
+      clearReadTimer()
+      lamp.value = packet[0] == 0x31 ? 'on' : 'off'
+      console.log(logPrefix + '回读状态：' + (lamp.value == 'on' ? '开灯' : '关灯'))
+      if (notice.value.length > 0) notice.value = '上次指令未确认，已重新读取设备状态。'
+      phase.value = 'ready'
+    })
+    adapterListener = uni.onBluetoothAdapterStateChange((event) => {
+      if (event.available || !adapterReady) return
+      console.warn(logPrefix + '手机蓝牙适配器已不可用')
+      adapterReady = false
+      if (phase.value != 'disconnecting') {
+        reset('手机蓝牙不可用，请打开蓝牙后重新连接。')
+      }
+    })
+  }
+  // #endif
+
+  function listen() {
+    // #ifdef APP-ANDROID || APP-IOS
+    if (listenersReady) return
+    try {
+      registerListeners()
+      listenersReady = true
+      console.log(logPrefix + '蓝牙监听已启用')
+    } catch (_) {
+      console.warn(logPrefix + missingBluetooth)
+      notice.value = missingBluetooth
+    }
+    // #endif
+  }
+
+  function release() {
+    // #ifdef APP-ANDROID || APP-IOS
+    if (foundListener != 0) uni.offBluetoothDeviceFound(foundListener)
+    if (linkListener != 0) uni.offBLEConnectionStateChange(linkListener)
+    if (valueListener != 0) uni.offBLECharacteristicValueChange(valueListener)
+    if (adapterListener != 0) uni.offBluetoothAdapterStateChange(adapterListener)
+    const wasOpening = phase.value == 'opening'
+    reset('')
+    if (adapterReady || wasOpening) uni.closeBluetoothAdapter({})
+    adapterReady = false
+    listenersReady = false
+    // #endif
+  }
+
+  const controller: ServoBle = { phase, lamp, writing, notice, devices, selectDevice, setLamp, toggleLink, listen, release }
+  return controller
+}

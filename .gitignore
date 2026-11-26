@@ -1,0 +1,11 @@
+# ESP-IDF local build output and generated configuration
+/mcpwm_servo_control/build/
+/mcpwm_servo_control/sdkconfig
+/mcpwm_servo_control/sdkconfig.old
+
+# HBuilderX build output and local run settings
+/app/舵机/unpackage/
+/app/舵机/.hbuilderx/
+
+# Local editor settings
+.vscode/

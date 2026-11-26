@@ -1,0 +1,551 @@
+<template>
+  <view class="screen">
+    <view class="status-inset" :style="{ height: statusBarHeight + 'px' }"></view>
+    <scroll-view class="scroll" direction="vertical" :show-scrollbar="false">
+      <view class="content">
+        <view class="header">
+          <text class="heading">灯光控制</text>
+          <view class="connection" :class="connected ? 'connection-active' : ''">
+            <view class="connection-dot" :class="connected ? 'connection-dot-active' : ''"></view>
+            <text class="connection-text">{{ connectionText }}</text>
+          </view>
+        </view>
+
+        <view class="hero" :class="lamp == 'on' ? 'hero-lit' : ''">
+          <view class="orbit orbit-outer" :class="lamp == 'on' ? 'orbit-outer-lit' : ''"></view>
+          <view class="orbit orbit-inner" :class="lamp == 'on' ? 'orbit-inner-lit' : ''"></view>
+          <view class="lamp">
+            <view class="ray ray-top" :class="lamp == 'on' ? 'ray-lit' : ''"></view>
+            <view class="ray ray-left" :class="lamp == 'on' ? 'ray-lit' : ''"></view>
+            <view class="ray ray-right" :class="lamp == 'on' ? 'ray-lit' : ''"></view>
+            <view class="bulb" :class="lamp == 'on' ? 'bulb-lit' : ''">
+              <view class="filament" :class="lamp == 'on' ? 'filament-lit' : ''"></view>
+            </view>
+            <view class="socket" :class="lamp == 'on' ? 'socket-lit' : ''"></view>
+            <view class="socket-end" :class="lamp == 'on' ? 'socket-end-lit' : ''"></view>
+          </view>
+          <view class="hero-caption">
+            <text class="lamp-state">{{ lampText }}</text>
+            <text class="lamp-description">{{ lampDescription }}</text>
+          </view>
+        </view>
+
+        <view class="card">
+          <text class="card-heading">灯光开关</text>
+          <view class="segments">
+            <button class="segment segment-left" :class="lamp == 'off' ? 'segment-selected' : ''"
+              :disabled="!canControl" @click="setLamp(false)">关灯</button>
+            <button class="segment segment-right" :class="lamp == 'on' ? 'segment-selected' : ''"
+              :disabled="!canControl" @click="setLamp(true)">开灯</button>
+          </view>
+        </view>
+
+        <view class="card">
+          <view class="bluetooth-header">
+            <view class="bluetooth-icon">
+              <view class="bluetooth-stem"></view>
+              <view class="bluetooth-upper"></view>
+              <view class="bluetooth-lower"></view>
+              <view class="bluetooth-cross-up"></view>
+              <view class="bluetooth-cross-down"></view>
+            </view>
+            <view class="bluetooth-title">
+              <text class="card-heading">蓝牙连接</text>
+              <text class="device-name">ESP32 · {{ DEVICE_NAME }}</text>
+            </view>
+          </view>
+
+          <button class="link-button" :class="connected ? 'link-button-connected' : ''"
+            :disabled="!canChangeLink" @click="toggleLink">{{ linkAction }}</button>
+
+          <view v-if="devices.length > 0" class="device-results">
+            <text class="results-heading">附近的灯控设备</text>
+            <view v-for="device in devices" :key="device.id" class="device-row">
+              <view class="device-details">
+                <text class="result-name">{{ DEVICE_NAME }}</text>
+                <text class="signal">{{ device.signal }} dBm · {{ device.id.slice(-8) }}</text>
+              </view>
+              <button class="device-button" :disabled="phase != 'idle' && phase != 'scanning'"
+                @click="selectDevice(device.id)">连接</button>
+            </view>
+          </view>
+
+          <text v-if="notice.length > 0" class="notice">{{ notice }}</text>
+        </view>
+
+        <view :style="{ height: bottomInset + 'px' }"></view>
+      </view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { DEVICE_NAME, useServoBle } from './servo-ble.uts'
+
+  const { phase, lamp, writing, notice, devices, selectDevice, setLamp, toggleLink, listen, release } = useServoBle()
+  const windowInfo = uni.getWindowInfo()
+  const statusBarHeight = windowInfo.statusBarHeight
+  const bottomInset = windowInfo.safeAreaInsets.bottom
+  const connected = computed((): boolean => phase.value == 'ready' || phase.value == 'syncing' || phase.value == 'disconnecting')
+  const canControl = computed((): boolean => phase.value == 'ready' && !writing.value)
+  const canChangeLink = computed((): boolean => phase.value == 'idle' || phase.value == 'scanning' || canControl.value)
+  const connectionText = computed((): string => {
+    if (phase.value == 'disconnecting') return '正在断开'
+    if (connected.value) return '已连接'
+    if (phase.value == 'connecting') return '连接中'
+    if (phase.value == 'scanning') return '搜索中'
+    return '未连接'
+  })
+  const lampText = computed((): string => {
+    if (lamp.value == 'on') return '灯已开启'
+    if (lamp.value == 'off') return '灯已关闭'
+    return '灯光状态未知'
+  })
+  const lampDescription = computed((): string => {
+    if (writing.value) return '正在发送灯光指令'
+    if (phase.value == 'syncing') return '正在读取设备状态'
+    if (connected.value) return 'ESP32 已确认的开关状态'
+    return '连接灯控设备后查看状态'
+  })
+  const linkAction = computed((): string => {
+    if (phase.value == 'opening') return '正在启动蓝牙…'
+    if (phase.value == 'scanning') return '停止搜索'
+    if (phase.value == 'stopping') return '正在停止搜索…'
+    if (phase.value == 'connecting') return '正在连接…'
+    if (phase.value == 'syncing') return '正在同步…'
+    if (phase.value == 'disconnecting') return '正在断开…'
+    if (phase.value == 'ready') return '断开蓝牙'
+    return '搜索蓝牙设备'
+  })
+
+  onReady(() => listen())
+  onUnload(() => release())
+</script>
+
+<style>
+  .screen {
+    flex: 1;
+    background-color: #f3f6fc;
+  }
+
+  .scroll {
+    flex: 1;
+  }
+
+  .content {
+    width: 100%;
+    max-width: 480px;
+    align-self: center;
+    padding: 20px 20px 22px;
+  }
+
+  .header {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 18px;
+  }
+
+  .heading {
+    color: #101e3b;
+    font-size: 27px;
+    font-weight: 700;
+  }
+
+  .connection {
+    flex-direction: row;
+    align-items: center;
+    background-color: #e8edf7;
+    border-radius: 20px;
+    padding: 7px 11px;
+  }
+
+  .connection-active {
+    background-color: #dfeaff;
+  }
+
+  .connection-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 4px;
+    background-color: #8292b0;
+    margin-right: 6px;
+  }
+
+  .connection-dot-active {
+    background-color: #275bda;
+  }
+
+  .connection-text {
+    color: #344d7b;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .hero {
+    height: 270px;
+    position: relative;
+    align-items: center;
+    border-radius: 26px;
+    overflow: hidden;
+    background-color: #112851;
+    background-image: linear-gradient(to bottom right, #143977, #101d3b);
+  }
+
+  .hero-lit {
+    background-color: #1645b3;
+    background-image: linear-gradient(to bottom right, #225bec, #122958);
+  }
+
+  .orbit {
+    position: absolute;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #36538a;
+  }
+
+  .orbit-outer {
+    width: 178px;
+    height: 178px;
+    border-radius: 89px;
+    top: 18px;
+  }
+
+  .orbit-inner {
+    width: 146px;
+    height: 146px;
+    border-radius: 73px;
+    top: 34px;
+    background-color: #203c70;
+    border-color: #426399;
+  }
+
+  .orbit-outer-lit {
+    border-color: #719bff;
+  }
+
+  .orbit-inner-lit {
+    background-color: #5389fc;
+    background-image: linear-gradient(to bottom right, #79a7ff, #315fdf);
+    border-color: #a0bdff;
+  }
+
+  .lamp {
+    width: 144px;
+    height: 128px;
+    position: relative;
+    margin-top: 47px;
+  }
+
+  .ray {
+    position: absolute;
+    border-radius: 3px;
+    background-color: #6285bf;
+  }
+
+  .ray-top {
+    width: 3px;
+    height: 10px;
+    left: 71px;
+    top: 1px;
+  }
+
+  .ray-left {
+    width: 11px;
+    height: 3px;
+    left: 15px;
+    top: 30px;
+    transform: rotate(30deg);
+  }
+
+  .ray-right {
+    width: 11px;
+    height: 3px;
+    right: 15px;
+    top: 30px;
+    transform: rotate(-30deg);
+  }
+
+  .ray-lit {
+    background-color: #e8f3ff;
+  }
+
+  .bulb {
+    width: 68px;
+    height: 72px;
+    left: 38px;
+    top: 18px;
+    position: absolute;
+    align-items: center;
+    border-width: 3px;
+    border-style: solid;
+    border-color: #91aedb;
+    border-top-left-radius: 35px;
+    border-top-right-radius: 35px;
+    border-bottom-left-radius: 24px;
+    border-bottom-right-radius: 24px;
+    background-color: #2b4d86;
+  }
+
+  .bulb-lit {
+    border-color: #ffffff;
+    background-color: #e9f5ff;
+    background-image: linear-gradient(to bottom, #ffffff, #b8dbff);
+  }
+
+  .filament {
+    width: 21px;
+    height: 14px;
+    margin-top: 34px;
+    border-bottom-left-radius: 8px;
+    border-bottom-right-radius: 8px;
+    border-right-width: 2px;
+    border-bottom-width: 2px;
+    border-left-width: 2px;
+    border-style: solid;
+    border-color: #91aedb;
+  }
+
+  .filament-lit {
+    border-color: #4174d9;
+  }
+
+  .socket {
+    width: 28px;
+    height: 5px;
+    position: absolute;
+    top: 95px;
+    left: 58px;
+    border-radius: 3px;
+    background-color: #91aedb;
+  }
+
+  .socket-end {
+    width: 16px;
+    height: 4px;
+    position: absolute;
+    top: 105px;
+    left: 64px;
+    border-radius: 2px;
+    background-color: #91aedb;
+  }
+
+  .socket-lit, .socket-end-lit {
+    background-color: #e9f5ff;
+  }
+
+  .hero-caption {
+    align-items: center;
+    position: absolute;
+    bottom: 22px;
+  }
+
+  .lamp-state {
+    font-size: 25px;
+    font-weight: 700;
+    color: #ffffff;
+  }
+
+  .lamp-description {
+    margin-top: 5px;
+    color: #d0dfff;
+    font-size: 13px;
+    text-align: center;
+  }
+
+  .card {
+    margin-top: 14px;
+    padding: 16px;
+    background-color: #ffffff;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #e1e8f5;
+    border-radius: 20px;
+  }
+
+  .card-heading {
+    color: #17284b;
+    font-size: 17px;
+    font-weight: 700;
+  }
+
+  .segments {
+    flex-direction: row;
+    border-radius: 14px;
+    background-color: #edf2fc;
+    padding: 4px;
+    margin-top: 12px;
+  }
+
+  .segment {
+    flex: 1;
+    margin: 0;
+    padding: 0;
+    height: 46px;
+    line-height: 46px;
+    border-width: 0;
+    border-radius: 11px;
+    background-color: #edf2fc;
+    color: #385384;
+    text-align: center;
+    font-size: 15px;
+    font-weight: 700;
+  }
+
+  .segment-left {
+    margin-right: 2px;
+  }
+
+  .segment-right {
+    margin-left: 2px;
+  }
+
+  .segment-selected {
+    background-color: #244fcd;
+    color: #ffffff;
+    opacity: 1;
+  }
+
+  .bluetooth-header {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .bluetooth-icon {
+    width: 42px;
+    height: 42px;
+    position: relative;
+    border-radius: 13px;
+    background-color: #e9efff;
+    margin-right: 11px;
+  }
+
+  .bluetooth-stem, .bluetooth-upper, .bluetooth-lower, .bluetooth-cross-up, .bluetooth-cross-down {
+    position: absolute;
+    background-color: #2855d5;
+    border-radius: 1px;
+  }
+
+  .bluetooth-stem {
+    width: 2px;
+    height: 23px;
+    left: 20px;
+    top: 9px;
+  }
+
+  .bluetooth-upper, .bluetooth-lower {
+    width: 9px;
+    height: 2px;
+    left: 20px;
+  }
+
+  .bluetooth-upper {
+    top: 12px;
+    transform: rotate(42deg);
+  }
+
+  .bluetooth-lower {
+    top: 27px;
+    transform: rotate(-42deg);
+  }
+
+  .bluetooth-cross-up, .bluetooth-cross-down {
+    width: 18px;
+    height: 2px;
+    left: 12px;
+    top: 20px;
+  }
+
+  .bluetooth-cross-up {
+    transform: rotate(-43deg);
+  }
+
+  .bluetooth-cross-down {
+    transform: rotate(43deg);
+  }
+
+  .bluetooth-title {
+    flex: 1;
+  }
+
+  .device-name {
+    margin-top: 3px;
+    color: #526585;
+    font-size: 12px;
+  }
+
+  .link-button {
+    margin: 13px 0 0;
+    padding: 0;
+    height: 47px;
+    line-height: 47px;
+    text-align: center;
+    border-width: 0;
+    border-radius: 12px;
+    background-color: #244fcd;
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 700;
+  }
+
+  .link-button-connected {
+    background-color: #eaf0ff;
+    color: #224aae;
+  }
+
+  .device-results {
+    margin-top: 16px;
+  }
+
+  .results-heading {
+    color: #526585;
+    font-size: 12px;
+  }
+
+  .device-row {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    background-color: #f3f6fc;
+  }
+
+  .device-details {
+    flex: 1;
+  }
+
+  .result-name {
+    color: #17284b;
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  .signal {
+    margin-top: 3px;
+    color: #526585;
+    font-size: 12px;
+  }
+
+  .device-button {
+    margin: 0 0 0 8px;
+    padding: 0 13px;
+    height: 44px;
+    line-height: 44px;
+    text-align: center;
+    border-width: 0;
+    border-radius: 9px;
+    background-color: #e2ebff;
+    color: #224aae;
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  .notice {
+    margin-top: 11px;
+    color: #435a83;
+    font-size: 13px;
+    line-height: 20px;
+  }
+</style>
